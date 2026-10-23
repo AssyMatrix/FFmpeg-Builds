@@ -55,11 +55,6 @@ ffbuild_dockerbuild() {
     # Kill build of unused and broken tools.
     echo > libvmaf/tools/meson.build
 
-    # Work around symbol collisions with libsvm's global functions.
-    sed -i -E 's/([^.>:_[:alnum:]])swap\(/\1libsvm_swap(/g' libvmaf/src/svm.cpp || return 1
-    sed -i -E 's/([^.>:_[:alnum:]])min\(/\1libsvm_min(/g' libvmaf/src/svm.cpp || return 1
-    sed -i -E 's/([^.>:_[:alnum:]])max\(/\1libsvm_max(/g' libvmaf/src/svm.cpp || return 1
-
     local myconf=(
         --prefix="$FFBUILD_PREFIX"
         --buildtype=release
@@ -83,10 +78,12 @@ ffbuild_dockerbuild() {
     fi
 
     if [[ $TARGET == win* || $TARGET == linux* ]]; then
-        myconf+=(--cross-file=/cross.meson)
+        myconf+=(
+            --cross-file=/cross.meson
+        )
     else
         echo "Unknown target: $TARGET"
-        return 1
+        return -1
     fi
 
     if (( cuda )); then
