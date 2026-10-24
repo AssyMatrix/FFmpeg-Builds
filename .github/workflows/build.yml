@@ -127,7 +127,7 @@ jobs:
           set -e
           ./download.sh
           ./util/clean_cache.sh
-          tar czf .cache/cache.tar.gz .cache/downloads/*
+          tar czf .cache/cache.tar.gz --exclude='*45-vmaf*' .cache/downloads/*
       - name: Upload cache artifact
         if: ${{ matrix.arch == 'x86' }}
         uses: actions/upload-artifact@v7
