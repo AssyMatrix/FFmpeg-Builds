@@ -11,8 +11,6 @@ CUDA_VERSION="13.4"
 CUDA_PKG="cuda-nvcc-${CUDA_VERSION//./-}"
 CUDA_PATH="/usr/local/cuda-${CUDA_VERSION}"
 CUDA_KEYRING_SHA256_X86_64="f7f474b5f6a4adf987aa587920df00e713285958ef6a913dda1945a544a3099e"
-# Part of the dl string, so bumping it forces a fresh nvcc download even if nothing else changed.
-CUDA_DL_REV=1
 
 ffbuild_enabled() {
     return 0
@@ -25,60 +23,28 @@ ffbuild_dockerstage() {
 ffbuild_dockerdl() {
     default_dl .
     echo "git-mini-clone \"$SCRIPT_REPO2\" \"$SCRIPT_COMMIT2\" ffnvcodec"
-    # Everything that should invalidate the cached tarball must appear in this string.
-    echo "vmaf_dl_nvcc \"$CUDA_PKG\" \"$CUDA_DL_REV\" \"$CUDA_KEYRING_SHA256_X86_64\""
+    # Anything that should invalidate the cached tarball (e.g. a CUDA bump) must change this string.
+    echo "vmaf_dl_nvcc \"$CUDA_PKG\" \"$CUDA_KEYRING_SHA256_X86_64\""
 }
 
-# ---- Download side: runs once per dl-string change, via download.sh, as non-root. ----
-# Resolves <pkg> and its dependencies from <sources.list> with apt's state kept in a
-# temp dir (no root, nothing installed), then downloads each .deb into <dest> and
-# verifies it against the SHA256 in the signed package index.
-vmaf_apt_fetch() {
-    local list="$1" dest="$2" pkg="$3"
-    local st uris url fn size hash name sha
-    st="$(mktemp -d)" || return 1
-    mkdir -p "$st/state/lists/partial" "$st/cache/archives/partial" "$dest" || return 1
-    local apt_opts=(
-        -o Dir::State="$st/state" -o Dir::Cache="$st/cache"
-        -o Dir::Etc::SourceList="$list" -o Dir::Etc::SourceParts=-
-        -o Debug::NoLocking=1
-    )
-
-    apt-get "${apt_opts[@]}" -qq update || return 1
-    uris="$(apt-get "${apt_opts[@]}" -qq --print-uris install --no-install-recommends "$pkg" | tr -d "'")" || return 1
-    [[ -n $uris ]] || { echo "ERROR: apt resolved nothing for $pkg"; return 1; }
-
-    while read -r url fn size hash; do
-        name="${fn%%_*}"
-        # --print-uris only shows MD5; take SHA256 from the (signature-checked) index instead.
-        sha="$(apt-cache "${apt_opts[@]}" show --no-all-versions "$name" | awk '/^SHA256:/{print $2; exit}')"
-        [[ -n $sha ]] || { echo "ERROR: no SHA256 in index for $name"; return 1; }
-        curl -fsSL --retry 3 -o "$dest/$fn" "$url" || return 1
-        echo "${sha}  $dest/$fn" | sha256sum -c - || return 1
-    done <<<"$uris"
-
-    rm -rf "$st"
-}
-
-# $1 = nvcc package, $2 = CUDA_DL_REV (only there to change the dl hash), $3 = pinned keyring sha256
+# Download stage (non-root, x86_64 base image, runs once per dl-string change):
+# fetch nvcc and its dependencies into ./nvcc-debs. apt verifies the .debs against the
+# signed index; the keyring behind that signature is pinned by sha256.
 vmaf_dl_nvcc() {
-    local pkg="$1" keyring_sha256="$3" distro tmp
-    distro="$(. /etc/os-release && [[ $ID == ubuntu ]] && echo "ubuntu${VERSION_ID//./}")"
-    [[ -n $distro ]] || { echo "ERROR: base image is not Ubuntu"; return 1; }
-    local repo="https://developer.download.nvidia.com/compute/cuda/repos/${distro}/x86_64"
+    local t repo
+    t="$(mktemp -d)" || return 1
+    repo="https://developer.download.nvidia.com/compute/cuda/repos/$(. /etc/os-release; echo "ubuntu${VERSION_ID//./}")/x86_64"
 
-    tmp="$(mktemp -d)" || return 1
-    curl -fsSL -o "$tmp/cuda-keyring.deb" "${repo}/cuda-keyring_1.1-1_all.deb" || return 1
-    echo "${keyring_sha256}  $tmp/cuda-keyring.deb" | sha256sum -c - || {
-        echo "ERROR: CUDA keyring hash mismatch; actual:"
-        sha256sum "$tmp/cuda-keyring.deb"
-        return 1
-    }
-    dpkg-deb -x "$tmp/cuda-keyring.deb" "$tmp/kr" || return 1
-    echo "deb [signed-by=$tmp/kr/usr/share/keyrings/cuda-archive-keyring.gpg] ${repo}/ /" > "$tmp/sources.list"
+    curl -fsSL -o "$t/keyring.deb" "$repo/cuda-keyring_1.1-1_all.deb" || return 1
+    echo "$2  $t/keyring.deb" | sha256sum -c - || { sha256sum "$t/keyring.deb"; return 1; }
+    dpkg-deb -x "$t/keyring.deb" "$t/kr" || return 1
+    echo "deb [signed-by=$t/kr/usr/share/keyrings/cuda-archive-keyring.gpg] $repo/ /" > "$t/src.list"
 
-    vmaf_apt_fetch "$tmp/sources.list" nvcc-debs "$pkg" || return 1
-    rm -rf "$tmp"
+    # Private apt dirs so this works without root and installs nothing.
+    mkdir -p "$t/state/lists/partial" "$t/cache/archives/partial" nvcc-debs || return 1
+    local apt=(apt-get -qq -o Dir::State="$t/state" -o Dir::Cache="$t/cache" -o Dir::Etc::SourceList="$t/src.list" -o Dir::Etc::SourceParts=- -o Debug::NoLocking=1)
+    "${apt[@]}" update && "${apt[@]}" install --download-only --no-install-recommends "$1" || return 1
+    mv "$t"/cache/archives/*.deb nvcc-debs/ && rm -rf "$t"
 }
 
 # Static libvmaf contains C++ (svm.cpp). AOM's CMake and FFmpeg's configure read
@@ -99,13 +65,9 @@ vmaf_fix_pc() {
 }
 
 ffbuild_dockerbuild() {
-    # CUDA needs the x86_64 nvcc debs from the download cache, so arm hosts build without it.
+    # The cached nvcc debs are x86_64, so only x86_64 hosts build the CUDA path.
     local cuda=0
-    if [[ $(dpkg --print-architecture) == amd64 ]]; then
-        cuda=1
-    else
-        echo "Non-x86_64 build host: building libvmaf without CUDA"
-    fi
+    [[ $(uname -m) == x86_64 ]] && cuda=1
 
     for patch in /patches/*.patch; do
         echo "Applying $patch"
@@ -146,22 +108,13 @@ ffbuild_dockerbuild() {
         return -1
     fi
 
-    local cuda_pkgs=()
     if (( cuda )); then
         # nv-codec-headers: needed at build time for VMAF's CUDA headers.
-        local ffnv="ffnvcodec"
-        make -C "$ffnv" PREFIX="$FFBUILD_PREFIX" install || return 1
+        make -C ffnvcodec PREFIX="$FFBUILD_PREFIX" install || return 1
         export CPATH="$FFBUILD_PREFIX/include${CPATH:+:$CPATH}"
 
-        # Install nvcc from the debs the download stage cached (mounted via /cache.tar.xz).
-        # No network, no apt repo, nothing written outside this RUN's throwaway layer.
-        shopt -s nullglob
-        local debs=(nvcc-debs/*.deb)
-        shopt -u nullglob
-        (( ${#debs[@]} )) || { echo "ERROR: no nvcc debs in the download cache"; return 1; }
-        for d in "${debs[@]}"; do cuda_pkgs+=("$(dpkg-deb -f "$d" Package)"); done
-        dpkg -i "${debs[@]}" || return 1
-        command -v g++ >/dev/null || { echo "ERROR: g++ missing from base image"; return 1; }
+        # nvcc comes from the download cache (see vmaf_dl_nvcc); it is purged again at the end.
+        dpkg -i nvcc-debs/*.deb || return 1
         export PATH="${CUDA_PATH}/bin:$PATH"
 
         # NVCC only generates device fatbins; use the build machine's compiler,
@@ -197,7 +150,7 @@ ffbuild_dockerbuild() {
 
     if (( cuda )); then
         # Keep the SDK out of this stage's cached layer (only DESTPREFIX is used).
-        dpkg --purge --force-depends "${cuda_pkgs[@]}" || true
+        for d in nvcc-debs/*.deb; do dpkg-deb -f "$d" Package; done | xargs dpkg --purge --force-depends || true
         rm -rf /usr/local/cuda*
     fi
 }
