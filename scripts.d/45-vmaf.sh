@@ -150,7 +150,7 @@ ffbuild_dockerbuild() {
 
     if (( cuda )); then
         # Keep the SDK out of this stage's cached layer (only DESTPREFIX is used).
-        for d in nvcc-debs/*.deb; do dpkg-deb -f "$d" Package; done | xargs dpkg --purge --force-depends || true
+        for d in nvcc-debs/*.deb; do dpkg-deb -f "$d" Package; done | xargs dpkg --purge --force-depends; echo "purge rc=$?"; dpkg -l | grep -iE 'cuda|nvvm|nvptx'        
         rm -rf /usr/local/cuda*
     fi
 }
