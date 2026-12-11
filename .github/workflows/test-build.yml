@@ -16,6 +16,10 @@ on:
         description: 'Variant, e.g. "gpl 9.0"'
         type: string
         default: 'gpl 9.0'
+      ffmpeg:
+        description: 'Also build ffmpeg (uncheck to only build + audit the image)'
+        type: boolean
+        default: true
       release:
         description: 'Publish a test release on success'
         type: boolean
@@ -53,6 +57,7 @@ jobs:
   pick_ffmpeg:
     name: Pick runner (ffmpeg)
     needs: image
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ffmpeg }}
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.p.outputs.runner }}
@@ -64,6 +69,7 @@ jobs:
           n=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runners" --jq '[.runners[] | select(.status=="online" and .busy==false and any(.labels[]; .name=="beefy"))] | length') || { echo "::warning::runner API check failed, falling back to github-hosted"; n=0; }
           if [ "$n" -gt 0 ]; then echo 'runner=["self-hosted","beefy"]' >> "$GITHUB_OUTPUT"; else echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"; fi
           echo "online idle runners: $n"
+
   image:
     name: Build image
     needs: pick_image
@@ -120,6 +126,35 @@ jobs:
           tags: ${{ steps.imagename.outputs.name }}:latest
           cache-to: type=registry,mode=max,ref=${{ steps.imagename.outputs.name }}:cache
           cache-from: type=registry,ref=${{ steps.imagename.outputs.name }}:cache
+
+      # Workflow commands are disabled by "Stop Commands" above, so the audit steps
+      # use plain echo + exit 1 instead of ::error::.
+      - name: Audit final image for NVIDIA leftovers
+        # flip to false once the vmaf purge is fixed so regressions block the pipeline
+        continue-on-error: true
+        run: |
+          IMG="${{ steps.imagename.outputs.name }}:latest"
+          docker pull -q "$IMG" >/dev/null
+          echo "== registered packages"
+          left="$(docker run --rm --entrypoint sh "$IMG" -c 'dpkg-query -W -f="\${Package}\n" | grep -iE "^(cuda|libnvvm|libnvptx|libcu|nvidia)"' || true)"
+          echo "$left"
+          echo "== leftover files"
+          files="$(docker run --rm --entrypoint sh "$IMG" -c 'ls -d /usr/local/cuda* /etc/alternatives/cuda* /etc/ld.so.conf.d/*cuda* /usr/lib/pkgconfig/cuda*.pc /usr/lib/pkgconfig/cudart*.pc /var/lib/dpkg/alternatives/cuda* 2>/dev/null' || true)"
+          echo "$files"
+          if [ -n "$left$files" ]; then echo "ERROR: NVIDIA leftovers in final image"; exit 1; fi
+          echo "final image clean"
+
+      - name: Audit cache layers for NVIDIA leftovers
+        continue-on-error: true
+        run: |
+          command -v skopeo >/dev/null || sudo apt-get install -y skopeo
+          rm -rf /tmp/cx
+          skopeo copy --src-creds "${{ github.actor }}:${{ github.token }}" "docker://${{ steps.imagename.outputs.name }}:cache" dir:/tmp/cx >/dev/null
+          hits="$(for f in /tmp/cx/*; do tar -tf "$f" 2>/dev/null; done | grep -E '^usr/local/cuda|^var/lib/dpkg/info/(cuda|libnv|libcu)|^var/lib/dpkg/alternatives/cuda|^etc/alternatives/cuda|^etc/ld\.so\.conf\.d/.*cuda|^usr/lib/pkgconfig/cuda|^usr/lib/pkgconfig/cudart|\.deb$|nvcc-debs' | sort -u || true)"
+          echo "$hits"
+          if [ -n "$hits" ]; then echo "ERROR: NVIDIA files in cache layers"; exit 1; fi
+          echo "cache layers clean"
+
       - name: Cleanup
         continue-on-error: true
         uses: BtbN/delete-untagged-ghcr-action@main
@@ -134,6 +169,7 @@ jobs:
   ffmpeg:
     name: Build ffmpeg and release
     needs: [image, pick_ffmpeg]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ffmpeg }}
     runs-on: ${{ fromJSON(needs.pick_ffmpeg.outputs.runner) }}
     steps:
       - name: Checkout
