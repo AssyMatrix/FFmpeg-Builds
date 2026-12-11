@@ -67,6 +67,7 @@ vmaf_fix_pc() {
 ffbuild_dockerbuild() {
     # The cached nvcc debs are x86_64, so only x86_64 hosts build the CUDA path.
     local cuda=0
+    local cuda_pkgs=()
     [[ $(uname -m) == x86_64 ]] && cuda=1
 
     for patch in /patches/*.patch; do
@@ -115,6 +116,8 @@ ffbuild_dockerbuild() {
 
         # nvcc comes from the download cache (see vmaf_dl_nvcc); it is purged again at the end.
         dpkg -i nvcc-debs/*.deb || return 1
+        mapfile -t cuda_pkgs < <(for d in nvcc-debs/*.deb; do dpkg-deb -f "$d" Package; done)
+
         export PATH="${CUDA_PATH}/bin:$PATH"
 
         # NVCC only generates device fatbins; use the build machine's compiler,
@@ -149,9 +152,9 @@ ffbuild_dockerbuild() {
     vmaf_fix_pc "$cuda" || return 1
 
     if (( cuda )); then
-        # Keep the SDK out of this stage's cached layer (only DESTPREFIX is used).
-        for d in nvcc-debs/*.deb; do dpkg-deb -f "$d" Package; done | xargs dpkg --purge --force-depends; echo "purge rc=$?"; dpkg -l | grep -iE 'cuda|nvvm|nvptx'        
+        dpkg --purge --force-depends "${cuda_pkgs[@]}" || return 1
         rm -rf /usr/local/cuda*
+        if dpkg-query -W -f='${Package}\n' | grep -E '^(cuda-|libnvvm|libnvptxcompiler|libnvjitlink)'; then echo "ERROR: CUDA packages still registered"; return 1; fi
     fi
 }
 
